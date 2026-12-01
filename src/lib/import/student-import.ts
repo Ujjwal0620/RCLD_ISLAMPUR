@@ -2,6 +2,8 @@
  * Pure legacy workbook normalization and preview validation.
  * Parsing and committing are deliberately separate; raw values are retained.
  */
+import { extractNormalizedStCode } from "@/lib/import/canonical";
+
 export type LegacyStudentRow = {
   St_Code?: unknown; St_Name?: unknown; D_O_B?: unknown; Sex?: unknown;
   St_Father?: unknown; Address?: unknown; Ph_no?: unknown; Qualification?: unknown;
@@ -18,8 +20,8 @@ export type StudentPreviewRow = {
 };
 const text = (value: unknown): string => value === null || value === undefined ? "" : String(value).trim();
 
-export function normalizeLegacyCode(value: unknown): string {
-  return String(value ?? "").trim().replace(/\.0$/, "");
+export function normalizeLegacyCode(value: unknown, rawName: unknown = ""): string {
+  return extractNormalizedStCode(value, rawName);
 }
 export function cleanLegacyName(value: unknown, registrationCode?: unknown): string {
   void registrationCode;
@@ -87,12 +89,17 @@ export function financialYearForDate(value: unknown): string {
   if (!date) return "";
   const year = Number(date.slice(0, 4));
   const start = Number(date.slice(5, 7)) >= 4 ? year : year - 1;
-  return String(start) + "-" + String(start + 1).slice(-2);
+  return String(start) + "-" + String(start + 1);
 }
+/**
+ * MR numbers reset every financial year, so the year is part of the key.
+ * Never deduplicate on mrNo alone.
+ */
 export function paymentDeduplicationKey(input: { studentCode: unknown; receiptNo: unknown; paymentDate: unknown; amount: unknown }): string {
-  const amount = Number(String(input.amount ?? "").replace(/,/g, ""));
-  const amountPaise = Number.isFinite(amount) ? Math.round(amount * 100) : "";
-  return [normalizeLegacyCode(input.studentCode), financialYearForDate(input.paymentDate), text(input.receiptNo).replace(/\.0$/, ""), excelDate(input.paymentDate), String(amountPaise)].join("|");
+  void input.amount;
+  const financialYear = financialYearForDate(input.paymentDate);
+  const normalizedMrNo = text(input.receiptNo).replace(/\.0$/, "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  return `${normalizeLegacyCode(input.studentCode)}|${normalizedMrNo}|${financialYear}`;
 }
 export function courseFeeForLegacyLabel(value: unknown): { courseCode: string; totalFeePaise: number | null } {
   const label = text(value).toUpperCase().replace(/\s+/g, " ").replace(/_/g, "-");
@@ -119,7 +126,7 @@ export function previewLegacyStudents(rows: LegacyStudentRow[]): StudentPreviewR
     const dateOfBirth = excelDate(raw.D_O_B);
     const admissionDate = excelDate(raw.D_O_A);
     const phones = extractIndianMobiles(raw.Ph_no);
-    const registrationCode = normalizeLegacyCode(raw.St_Code);
+    const registrationCode = normalizeLegacyCode(raw.St_Code, raw.St_Name);
     const parsedAddress = parseLegacyAddress(raw.Address);
     if (!registrationCode) issues.push({ row: index + 2, field: "St_Code", code: "MISSING_REGISTRATION_CODE", message: "Registration code is blank.", severity: "WARNING" });
     if (!cleanLegacyName(raw.St_Name, raw.St_Code)) issues.push({ row: index + 2, field: "St_Name", code: "MISSING_NAME", message: "Student name is blank.", severity: "ERROR" });

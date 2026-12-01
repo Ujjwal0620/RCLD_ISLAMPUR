@@ -18,7 +18,14 @@ import StudentProfileHero from "@/components/students/profile/StudentProfileHero
 import StudentPersonalDetails from "@/components/students/profile/StudentPersonalDetails";
 import FeeLedgerClient, { type LedgerRow } from "@/components/students/FeeLedgerClient";
 import FeeReceiptWorkspace from "@/components/students/FeeReceiptWorkspace";
+import StudentFeeSummaryPanel, { type StudentFeeSummaryView } from "@/components/students/StudentFeeSummaryPanel";
+import StudentFeePlanEditor from "@/components/students/StudentFeePlanEditor";
 import PrintButton from "@/components/PrintButton";
+import { buildStudentFeeSummary } from "@/lib/fees/student-fee-summary";
+import { allocatePaymentsFIFO, buildInstallments } from "@/lib/student-import/fee-allocation";
+import { resolveCourseFee } from "@/lib/student-import/course-fee-rules";
+import StudentFee from "@/models/StudentFee";
+import Course from "@/models/Course";
 import { StudentRegistrationFormPrintButton, type RegistrationPrintStudent } from "@/components/students/StudentRegistrationFormPrint";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +50,7 @@ export default async function StudentProfilePage({ params, searchParams }: Param
   const resolvedCode = normalizeStCode(raw.stCode ?? raw.normalizedStCode ?? "") || id;
   const student = normalizeStudentRecord(raw as Record<string, unknown>);
   const printStudent = JSON.parse(JSON.stringify(raw)) as RegistrationPrintStudent;
-  const [identifiers, enrollments, feePayments, legacyPayments] = await Promise.all([
+  const [identifiers, enrollments, feePayments, legacyPayments, feePlan, courseMaster] = await Promise.all([
     StudentIdentifier.find({ studentId: raw._id }).sort({ isPrimary: -1, createdAt: 1 }).lean(),
     Enrollment.find({ studentId: raw._id }).sort({ createdAt: -1 }).lean(),
     FeePayment.find({ $or: [
@@ -51,7 +58,9 @@ export default async function StudentProfilePage({ params, searchParams }: Param
       { normalizedStCode: normalizeStCode(raw.stCode ?? raw.normalizedStCode ?? raw.studentNumber ?? resolvedCode) },
       { studentId: raw._id }
     ] }).sort({ paymentDate: -1 }).lean(),
-    FeeLedgerEntry.find({ studentId: raw._id }).sort({ paidAt: -1 }).limit(50).lean()
+    FeeLedgerEntry.find({ studentId: raw._id }).sort({ paidAt: -1 }).limit(50).lean(),
+    StudentFee.findOne({ stCode: resolvedCode }).lean(),
+    Course.findOne({ code: String(raw.course || raw.courseName || "").toUpperCase() }).select("totalFeePaise").lean()
   ]);
 
   const ledger: LedgerRow[] = feePayments.map((payment) => {
@@ -65,7 +74,9 @@ export default async function StudentProfilePage({ params, searchParams }: Param
       source: String(payment.source ?? "").toLowerCase().includes("manual") ? "Manual" : "Excel Import",
       breakup: storedBreakup ? {
         admissionFee: Number(storedBreakup.admissionFee ?? 0),
-        installment: Number(storedBreakup.installment ?? 0),
+        installment: Number(storedBreakup.installment ?? 0) + Number(storedBreakup.courseFee ?? 0),
+        registrationFee: Number(storedBreakup.registrationFee ?? 0),
+        idCardFee: Number(storedBreakup.idCardFee ?? 0),
         labCharge: Number(storedBreakup.labCharge ?? 0),
         lateFine: Number(storedBreakup.lateFine ?? 0),
         other: Number(storedBreakup.other ?? 0)
@@ -80,6 +91,68 @@ export default async function StudentProfilePage({ params, searchParams }: Param
   const lastPayment = ledger[0]?.paymentDate ?? null;
   const legacyTotal = legacyPayments.reduce((sum, entry) => sum + (entry.kind === "PAYMENT" ? entry.amountPaise : entry.kind === "REFUND" || entry.kind === "REVERSAL" ? -entry.amountPaise : 0), 0);
   const admDate = raw.admissionDate ?? raw.dateOfAdmission ?? null;
+  const courseValue = String(raw.course || raw.courseName || "");
+  const masterTotal = courseMaster?.totalFeePaise != null ? Number(courseMaster.totalFeePaise) / 100 : null;
+  const feeSummary = buildStudentFeeSummary({
+    student: {
+      course: courseValue,
+      totalFee: Number(raw.totalFee ?? raw.fee ?? 0),
+      totalFeePaid: Number(raw.totalFeesPaid ?? 0),
+      dueAmount: Number(raw.dueAmount ?? 0)
+    },
+    plan: feePlan
+      ? {
+          courseFeeTotal: feePlan.courseFeeTotal,
+          discount: feePlan.discount,
+          admissionFee: feePlan.admissionFee,
+          registrationFee: feePlan.registrationFee,
+          idCardFee: feePlan.idCardFee
+        }
+      : null,
+    importedPayments: feePayments as never,
+    manualPayments: (feePlan?.payments ?? []) as never,
+    masterTotal
+  });
+  const feeRule = resolveCourseFee(courseValue, masterTotal);
+  const schedule = buildInstallments({
+    totalFee: feeSummary.payable,
+    admissionFee: feeSummary.plan?.admissionFee ?? feeRule.admissionFee,
+    installmentCount: feePlan?.installmentCount || feeRule.installmentCount,
+    installmentAmount: feePlan?.installmentAmount || feeRule.installmentAmount,
+    admissionDate: admDate
+  });
+  const allocation = allocatePaymentsFIFO(
+    schedule,
+    feeSummary.receipts
+      .filter((receipt) => receipt.courseFeePaid > 0)
+      .map((receipt) => ({ amount: receipt.courseFeePaid, paymentDate: receipt.paymentDate }))
+  );
+  const summaryView: StudentFeeSummaryView = {
+    courseFeeTotal: feeSummary.courseFeeTotal,
+    coursePaid: feeSummary.coursePaid,
+    courseDue: feeSummary.due,
+    instituteExtraCollected: feeSummary.totalInstituteExtras,
+    totalCollected: feeSummary.totalCollected,
+    receipts: feeSummary.receipts.length,
+    feeStatus: feeSummary.feeStatus,
+    discount: feeSummary.discount,
+    extras: [
+      { label: "Registration", amount: feeSummary.registrationCharges },
+      { label: "ID Card", amount: feeSummary.idCardCharges },
+      { label: "Lab", amount: feeSummary.labCharges },
+      { label: "Late fine", amount: feeSummary.lateFine },
+      { label: "Other", amount: feeSummary.otherCharges }
+    ].filter((item) => item.amount > 0),
+    installments: allocation.installments.map((item) => ({
+      index: item.index,
+      label: item.label,
+      amount: item.amount,
+      paid: item.paid,
+      balance: item.balance,
+      status: item.status,
+      dueDate: item.dueDate ? item.dueDate.toISOString() : null
+    }))
+  };
   const photoUrl = student.photoUrl;
   const printPhotoUrl = studentPhotoUrl(student as Record<string, unknown>, identifiers[0]?.code || resolvedCode);
   const cardStudent = toIdCardStudent(raw as Record<string, unknown>, identifiers[0], enrollments[0]);
@@ -146,7 +219,30 @@ export default async function StudentProfilePage({ params, searchParams }: Param
     </>}
 
     {tab === "fees" && <>
-      <FeeLedgerClient stCode={resolvedCode} payments={ledger} studentName={String(raw.cleanName || student.fullName || "")} totalFees={Number(raw.totalFee ?? 0)} dueAmount={Number(raw.dueAmount ?? 0)} />
+      <StudentFeeSummaryPanel
+        summary={summaryView}
+        plan={feePlan ? {
+          admissionFee: Number(feePlan.admissionFee ?? 0),
+          registrationFee: Number(feePlan.registrationFee ?? 0),
+          idCardFee: Number(feePlan.idCardFee ?? 0),
+          discount: Number(feePlan.discount ?? 0),
+          installmentCount: Number(feePlan.installmentCount ?? 0),
+          installmentAmount: Number(feePlan.installmentAmount ?? 0)
+        } : null}
+      />
+      <StudentFeePlanEditor
+        stCode={resolvedCode}
+        initial={feePlan ? {
+          courseFeeTotal: Number(feePlan.courseFeeTotal ?? 0),
+          discount: Number(feePlan.discount ?? 0),
+          admissionFee: Number(feePlan.admissionFee ?? 0),
+          registrationFee: Number(feePlan.registrationFee ?? 0),
+          idCardFee: Number(feePlan.idCardFee ?? 0),
+          installmentCount: Number(feePlan.installmentCount ?? 0),
+          installmentAmount: Number(feePlan.installmentAmount ?? 0)
+        } : null}
+      />
+      <FeeLedgerClient stCode={resolvedCode} payments={ledger} studentName={String(raw.cleanName || student.fullName || "")} totalFees={feeSummary.courseFeeTotal} dueAmount={feeSummary.due} />
       <section className="profile-fee-entry"><FeeReceiptWorkspace profileMode initialStCode={resolvedCode} initialName={String(raw.cleanName || student.fullName || "")} initialCourse={String(raw.course || raw.courseName || "")} initialTotalFee={Number(raw.totalFee ?? 0)} initialDueAmount={Number(raw.dueAmount ?? 0)} /></section>
       {legacyPayments.length > 0 && <article className="profile-panel"><div className="profile-panel-title"><Wallet size={17} /><h3>Legacy ledger entries</h3></div><div className="profile-total">{formatINR(legacyTotal / 100)}<small>{legacyPayments.length} legacy entries</small></div><ul className="profile-list">{legacyPayments.map((entry) => <li key={String(entry._id)}><b>{entry.kind} · {formatINR(entry.amountPaise / 100)}</b><span>{formatDate(entry.paidAt)} · {entry.receiptNumber || "No receipt number"}</span></li>)}</ul></article>}
     </>}

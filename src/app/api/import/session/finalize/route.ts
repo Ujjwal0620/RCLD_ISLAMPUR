@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requirePermission } from "@/lib/auth";
 import { buildStudentQuality } from "@/lib/import/canonical";
+import { bulkRecalculateStudentFees } from "@/lib/import/fee-aggregate";
 import Enrollment from "@/models/Enrollment";
 import FeeLedgerEntry from "@/models/FeeLedgerEntry";
 import FeePayment from "@/models/FeePayment";
@@ -15,8 +16,6 @@ import StudentMaster from "@/models/StudentMaster";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
-
-type AggregateGroup = { _id: unknown; total: number; count: number; last: Date | null };
 
 export async function POST(request: Request) {
   let sessionId = "";
@@ -45,9 +44,12 @@ export async function POST(request: Request) {
     const importedCodes = [...new Set((session.stCodes ?? []).map(String).filter(Boolean))];
     const expectedStudents = Number(session.counts?.studentRows ?? 0);
     const expectedFees = Number(session.counts?.feeRows ?? 0);
+    const unmatchedSkipped = Number(session.counts?.unmatchedFeesSkipped ?? 0);
     if (!importedCodes.length || importedCodes.length < expectedStudents) throw new Error("SYNC_GUARD_STUDENT_ROWS_INCOMPLETE");
-    const importedFeeCount = await FeePayment.countDocuments({ syncBatchId: sessionId });
-    if (importedFeeCount < expectedFees) throw new Error("SYNC_GUARD_FEE_ROWS_INCOMPLETE");
+    const importedFeeCount = await FeePayment.countDocuments({
+      $or: [{ stCode: { $in: importedCodes } }, { normalizedStCode: { $in: importedCodes } }]
+    });
+    if (importedFeeCount < Math.max(0, expectedFees - unmatchedSkipped)) throw new Error("SYNC_GUARD_FEE_ROWS_INCOMPLETE");
 
     const locked = await ImportSession.findOneAndUpdate(
       { _id: session._id, status: { $in: ["RUNNING", "PAUSED"] } },
@@ -60,7 +62,7 @@ export async function POST(request: Request) {
     let removedStaleFees = 0;
     let removedStaleDependents = 0;
 
-    {
+    if (session.mode === "SYNC") {
       const staleStudents = await Student.find({
         $nor: [
           { stCode: { $in: importedCodes } },
@@ -94,26 +96,20 @@ export async function POST(request: Request) {
         }
       }
 
-      const staleFeeDelete = await FeePayment.deleteMany({ $or: [
-        { stCode: { $nin: importedCodes } },
-        { normalizedStCode: { $nin: importedCodes } },
-        { syncBatchId: { $ne: sessionId } }
-      ] });
+      const staleFeeDelete = await FeePayment.deleteMany({
+        $and: [
+          { stCode: { $nin: importedCodes } },
+          { normalizedStCode: { $nin: importedCodes } }
+        ]
+      });
       removedStaleFees = staleFeeDelete.deletedCount ?? 0;
     }
 
-    const groups = await FeePayment.aggregate<AggregateGroup>([
-      { $match: { studentId: { $ne: null } } },
-      { $group: { _id: "$studentId", total: { $sum: "$amountPaid" }, count: { $sum: 1 }, last: { $max: "$paymentDate" } } }
-    ]);
-    const groupMap = new Map(groups.map((group) => [String(group._id), group]));
-    const allStudents = await Student.find({}).select("_id totalFee fee").lean();
+    const allStudents = await Student.find({}).select([
+      "_id", "totalFee", "fee", "dob", "fatherName", "address", "primaryPhone", "studentMobile",
+      "qualification", "formNo", "gender", "photoUrl", "hasPhoto", "dataIssues"
+    ].join(" ")).lean();
     const studentOps = allStudents.map((student) => {
-      const group = groupMap.get(String(student._id));
-      const count = Number(group?.count ?? 0);
-      const total = Number(group?.total ?? 0);
-      const configuredFee = Number(student.totalFee ?? student.fee ?? 0);
-      const due = Math.max(0, configuredFee - total);
       const existingIssues = Array.isArray(student.dataIssues) ? student.dataIssues.filter((issue) => issue !== "INVALID_DOB" && issue !== "INVALID_GENDER") : [];
       const quality = buildStudentQuality({
         dob: student.dob ?? null,
@@ -125,19 +121,13 @@ export async function POST(request: Request) {
         gender: student.gender || null,
         photoUrl: student.photoUrl || null,
         hasPhoto: Boolean(student.hasPhoto),
-        feePaymentsCount: count,
+        feePaymentsCount: 0,
         dataIssues: existingIssues
       });
       return {
         updateOne: {
           filter: { _id: student._id },
           update: { $set: {
-            totalFeesPaid: total,
-            totalPaid: total,
-            feePaymentsCount: count,
-            lastPaymentDate: group?.last ?? null,
-            hasFeesMapped: count > 0,
-            feeStatus: count === 0 ? "N/A" : configuredFee > 0 && due > 0 ? "PARTIAL" : "PAID",
             missingFields: quality.missingFields,
             dataIssues: quality.dataIssues,
             isProfileComplete: quality.isProfileComplete,
@@ -148,11 +138,13 @@ export async function POST(request: Request) {
     });
     if (studentOps.length) await Student.bulkWrite(studentOps as never, { ordered: false });
 
+    const recalculated = await bulkRecalculateStudentFees(importedCodes);
+
     const completedAt = new Date();
     session.status = "FINALIZED";
     session.completedAt = completedAt;
     session.durationMs = completedAt.getTime() - new Date(session.startedAt).getTime();
-    session.counts.matchedFees = importedFeeCount;
+    session.counts.matchedFees = Math.max(0, expectedFees - unmatchedSkipped);
     session.counts.staleStudentsDeleted = removedStale;
     session.counts.staleFeesDeleted = removedStaleFees;
     session.counts.staleDependentsDeleted = removedStaleDependents;
@@ -166,7 +158,7 @@ export async function POST(request: Request) {
       oldDeleted: removedStale + removedStaleFees + removedStaleDependents,
       oldFeesDeleted: removedStaleFees,
       unmatchedSkipped: Number(session.counts?.unmatchedFeesSkipped ?? 0),
-      aggregatedStudents: studentOps.length,
+      aggregatedStudents: recalculated,
       durationMs: session.durationMs
     };
     await ImportLog.updateOne({ batchId: sessionId }, { $set: { status: "FINALIZED", stats, completedAt, warnings: session.importErrors } });

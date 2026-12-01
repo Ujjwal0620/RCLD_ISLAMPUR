@@ -4,6 +4,7 @@ import { getCurrentUser } from "@/lib/auth";
 import BrandLogo from "@/components/BrandLogo";
 import GlobalQuickSearch from "@/components/GlobalQuickSearch";
 import SidebarToggle from "@/components/SidebarToggle";
+import SidebarBackdrop from "@/components/SidebarBackdrop";
 import {
   LayoutDashboard, Users, BookOpen, CalendarDays, Settings, BrainCircuit, ClipboardCheck,
   CreditCard, IdCard, UserRound, CalendarRange, Library, BookMarked, Megaphone, Handshake,
@@ -50,6 +51,7 @@ export default async function DashboardLayout({ children }: { children: React.Re
   const user = await getCurrentUser();
   if (!user) redirect("/login");
   return <div className="erp-shell">
+    <SidebarBackdrop />
     <aside className="erp-sidebar">
       <Link className="erp-brand" href="/dashboard"><BrandLogo compact /><span><b>RCLD ISLAMPUR</b><small>INSTITUTE ERP</small></span></Link>
       <nav className="erp-navigation">{groups.map((group) => <div className="nav-group" key={group.label}><div className="nav-caption">{group.label}</div>{group.items.map((item) => { const Icon = item.icon; return <Link key={item.href} href={item.href} className="nav-link" title={item.label}><Icon size={17} /><span>{item.label}</span></Link>; })}</div>)}</nav>

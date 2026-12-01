@@ -10,6 +10,8 @@ export type FeeReceiptData = {
   breakup: {
     admissionFee: number;
     installment: number;
+    registrationFee?: number;
+    idCardFee?: number;
     labCharge: number;
     lateFine: number;
     other: number;
@@ -26,6 +28,8 @@ export default function FeeReceiptSheet({ data }: { data: FeeReceiptData }) {
   const rows = [
     ["Admission Fee", data.breakup.admissionFee],
     ["Installment", data.breakup.installment],
+    ["Registration Fee", data.breakup.registrationFee ?? 0],
+    ["ID Card Fee", data.breakup.idCardFee ?? 0],
     ["Lab Charge", data.breakup.labCharge],
     ["Late Fine", data.breakup.lateFine],
     ["Others", data.breakup.other]
@@ -33,7 +37,7 @@ export default function FeeReceiptSheet({ data }: { data: FeeReceiptData }) {
   const total = rows.reduce((sum, [, amount]) => sum + Number(amount || 0), 0);
 
   return <article className="rcld-fee-sheet" id="rcld-fee-receipt-print">
-    <style>{`@page{size:A5 landscape;margin:0}`}</style>
+    <style>{`@page{size:A4 portrait;margin:8mm}`}</style>
     <header className="rcld-fee-head">
       <RCLDLogo style={{ width: 46, height: 46 }} />
       <div><b>RASHTRIYA COMPUTER LITERACY DRIVE</b><span>STUDENT FEE RECEIPT</span></div>

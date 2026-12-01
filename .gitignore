@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 node_modules
 .next
 out
@@ -13,3 +14,34 @@ coverage
 
 
 
+
+# Environment variables
+.env
+.env.local
+.env.development.local
+.env.production.local
+
+# Dependencies and build files
+node_modules/
+.next/
+out/
+dist/
+build/
+
+# Local student data and build cache
+public/rcld_islampur.students.json
+tsconfig.tsbuildinfo
+=======
+node_modules/
+.next/
+out/
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*.log
+.DS_Store
+coverage/
+.vercel/
+>>>>>>> origin/main

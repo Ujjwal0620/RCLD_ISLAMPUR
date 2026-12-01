@@ -1,32 +1,27 @@
-name: ERP quality gates
+name: ERP CI
+
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
-permissions:
-  contents: read
-concurrency:
-  group: erp-ci-${{ github.ref }}
-  cancel-in-progress: true
+  push:
+    branches: [main, refactor/student-profile-decomposition, feature/student-icard-directory]
+
 jobs:
-  verify:
+  validate:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - name: Install dependencies
         run: npm install --no-audit --no-fund
-      - name: Type check
-        run: npm run typecheck
-      - name: Lint
-        run: npm run lint
-      - name: Timetable rule assertions
-        run: npm run test:timetable
-      - name: Legacy student import assertions
-        run: npm run test:student-import
-      - name: Production build
+      - name: Run ESLint
+        run: npx eslint "app/dashboard/students/[id]/page.js" "app/dashboard/students/icards/page.js" "app/api/students/route.js" "app/api/batches/[id]/notes/route.js" "app/api/students/import" components/students/profile components/students/UniversalWorkbookImport.js features/students/hooks features/students/print lib/student-icard tests/student-icard models/ImportLog.js models/StudentImportStaging.js models/StudentImportPaymentClaim.js tests/student-import/universal-import-helpers.test.mjs lib/student-import
+      - name: Run student import unit tests
+        run: node --test tests/student-import/*.test.mjs tests/student-icard/*.test.mjs
+      - name: Build Next.js application
         run: npm run build

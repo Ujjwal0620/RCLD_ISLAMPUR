@@ -8,6 +8,32 @@ export type SafeDateResult = {
 
 const CURRENT_YEAR = new Date().getUTCFullYear();
 
+/**
+ * Canonical St_Code extractor shared by the CLI sync script and the live
+ * import routes. Recovers broken Excel RIGHT() cells such as "_8061",
+ * "RMA_5", "DAR_3", "TA_06" and "6\n500" (which otherwise collapses to
+ * "6500" after whitespace stripping and lands on the wrong student).
+ */
+export function extractNormalizedStCode(rawCode: unknown, rawName: unknown = ""): string {
+  const rawText = String(rawCode ?? "");
+  // Broken cell: the real code survives only in the name suffix ("NAME_19056\n500").
+  if (/\s/.test(rawText.trim())) {
+    const fromName = String(rawName ?? "").normalize("NFKC").trim().match(/_([0-9]+)(?:\s|$)/);
+    if (fromName) return fromName[1].replace(/^0+(?=\d)/, "");
+  }
+  const s = String(rawCode ?? "")
+    .normalize("NFKC")
+    .replace(/[\u200B-\u200D\uFEFF\u00A0\s]+/g, "")
+    .trim()
+    .replace(/\.0+$/, "");
+  if (/^\d+$/.test(s)) return s.replace(/^0+(?=\d)/, "");
+  const m1 = String(rawName ?? "").normalize("NFKC").trim().match(/_([0-9]+)(?:\s|$)/);
+  if (m1) return m1[1].replace(/^0+(?=\d)/, "");
+  const m2 = String(rawCode ?? "").match(/_([0-9]+)/);
+  if (m2) return m2[1].replace(/^0+(?=\d)/, "");
+  return "";
+}
+
 export function normalizeStCode(value: unknown): string {
   const text = String(value ?? "").trim().replace(/^\uFEFF/, "");
   if (!text || text.toLowerCase() === "nan" || text.toLowerCase() === "undefined" || text.toLowerCase() === "null") return "";

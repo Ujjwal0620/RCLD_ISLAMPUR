@@ -1,7 +1,9 @@
 import { NextResponse } from "next/server";
 import { requirePermission } from "@/lib/auth";
 import { ensureCanonicalIndexes } from "@/lib/ensure-indexes";
+import { extractNormalizedStCode } from "@/lib/import/canonical";
 import { dedupeStudentRows, normalizeStudentRow, type RawStudentRow } from "@/lib/import/canonical-rows";
+import { guardStudentImportUpdate } from "@/lib/import/import-field-guard";
 import ImportConflict from "@/models/ImportConflict";
 import ImportSession from "@/models/ImportSession";
 import Student from "@/models/Student";
@@ -10,6 +12,24 @@ export const runtime = "nodejs";
 export const maxDuration = 300;
 
 type ConflictPayload = { stCode?: string; rowNumber?: number; primaryName?: string; conflictingName?: string };
+
+const VOLATILE_FIELDS = new Set(["lastImportedAt", "updatedAt", "createdAt"]);
+
+function comparable(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return JSON.stringify(value.map((item) => comparable(item)));
+  if (value && typeof value === "object") {
+    return JSON.stringify(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, comparable(item)]));
+  }
+  return JSON.stringify(value ?? null);
+}
+
+function hasChanges(existing: Record<string, unknown>, next: Record<string, unknown>): boolean {
+  return Object.keys(next).some((key) => {
+    if (VOLATILE_FIELDS.has(key)) return false;
+    return comparable(existing[key]) !== comparable(next[key]);
+  });
+}
 
 export async function POST(request: Request) {
   try {
@@ -45,15 +65,36 @@ export async function POST(request: Request) {
       normalizedRows.push(normalized);
     }
 
-    const existingCodes = new Set<string>();
+    const existingByCode = new Map<string, Record<string, unknown>>();
     if (acceptedCodes.length) {
-      const matchedStudents = await Student.find({ stCode: { $in: acceptedCodes } }).select("stCode").lean();
-      for (const doc of matchedStudents) if (doc.stCode) existingCodes.add(String(doc.stCode));
+      const existingStudents = await Student.find({
+        $or: [
+          { stCode: { $in: acceptedCodes } },
+          { normalizedStCode: { $in: acceptedCodes } },
+          { studentNumber: { $in: acceptedCodes } }
+        ]
+      }).lean();
+      for (const doc of existingStudents) {
+        const code = extractNormalizedStCode(doc.stCode || doc.normalizedStCode || doc.studentNumber, doc.fullName || doc.studentName);
+        if (code) existingByCode.set(code, doc as Record<string, unknown>);
+      }
     }
-    const operations = normalizedRows.map((normalized) => ({
+    const changedRows = normalizedRows
+      .map((normalized) => {
+        const existing = existingByCode.get(normalized.stCode);
+        return { normalized, existing, set: guardStudentImportUpdate(normalized.set, existing) };
+      })
+      .filter(({ existing, set }) => !existing || hasChanges(existing, set));
+    const operations = changedRows.map(({ normalized, set }) => ({
       updateOne: {
-        filter: { stCode: normalized.stCode },
-        update: { $set: normalized.set, $setOnInsert: { photoUrl: "", hasPhoto: false, photoVersion: 0 } },
+        filter: {
+          $or: [
+            { stCode: normalized.stCode },
+            { normalizedStCode: normalized.stCode },
+            { studentNumber: normalized.stCode }
+          ]
+        },
+        update: { $set: set, $setOnInsert: { photoUrl: "", hasPhoto: false, photoVersion: 0 } },
         upsert: true
       }
     }));
@@ -64,11 +105,8 @@ export async function POST(request: Request) {
       const result = await Student.bulkWrite(operations as never, { ordered: false });
       inserted = (result.upsertedCount ?? 0) || 0;
       updated = (result.modifiedCount ?? 0) || 0;
-      if (inserted === 0 && updated === 0) {
-        inserted = acceptedCodes.filter((code) => !existingCodes.has(code)).length;
-        updated = acceptedCodes.length - inserted;
-      }
     }
+    const skipped = Math.max(0, acceptedCodes.length - inserted - updated);
 
     if (acceptedCodes.length) await ImportSession.updateOne({ sessionId }, { $addToSet: { stCodes: { $each: acceptedCodes } } });
 
@@ -105,7 +143,7 @@ export async function POST(request: Request) {
       }
     });
 
-    return NextResponse.json({ ok: true, received: rows.length, inserted, updated, duplicatesMerged: deduped.conflicts.length, conflicts: conflicts.length });
+    return NextResponse.json({ ok: true, received: rows.length, inserted, updated, skipped, duplicatesMerged: deduped.conflicts.length, conflicts: conflicts.length });
   } catch (error) {
     const message = error instanceof Error ? error.message : "STUDENT_CHUNK_FAILED";
     const status = message === "UNAUTHENTICATED" ? 401 : message === "FORBIDDEN" ? 403 : message.includes("E11000") ? 409 : 500;

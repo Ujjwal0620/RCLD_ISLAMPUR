@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { cleanStudentName, normalizeGender, normalizeStCode, parsePhones, parseSafeDate } from "../src/lib/import/canonical";
 import { buildFeeUpsertOperations, dedupeFeeRows, dedupeStudentRows, feeKey, normalizeFeeRow, normalizeStudentRow } from "../src/lib/import/canonical-rows";
 import { extractStCodeFromFilename } from "../src/lib/import/photo-name";
+import { allocatePaymentsFIFO, buildInstallments } from "../src/lib/student-import/fee-allocation";
+import { buildStudentFeeSummary } from "../src/lib/fees/student-fee-summary";
 
 assert.equal(normalizeStCode("21919.0"), "21919");
 assert.equal(normalizeStCode(" 6 "), "6");
@@ -46,6 +48,8 @@ assert.ok(firstFee && secondFee);
 assert.equal(firstFee.mrNo, "1");
 assert.equal(feeKey(firstFee), feeKey(secondFee));
 assert.equal(dedupeFeeRows([feeRow, { ...feeRow, __row: 3 }]).rows.length, 1);
+assert.equal(normalizeFeeRow({ __row: 400, Amt_Paid: 226090 }), null);
+assert.equal(dedupeFeeRows([feeRow, { __row: 400, Amt_Paid: 226090 }]).rows.length, 1);
 
 assert.ok(firstFee);
 const orphanFee = normalizeFeeRow({ ...feeRow, __row: 4, St_Code: "99999" });
@@ -67,11 +71,47 @@ for (const operation of feeOperations) {
   assert.equal(set.sourceFile, "fees.xlsx");
 }
 assert.equal((feeOperations[0].updateOne.update as { $set: Record<string, unknown> }).$set.studentId, "student-1");
-assert.equal((feeOperations[1].updateOne.update as { $set: Record<string, unknown> }).$set.studentId, null);
+assert.equal("studentId" in ((feeOperations[1].updateOne.update as { $set: Record<string, unknown> }).$set), false);
 
 assert.equal(extractStCodeFromFilename("21919.jpg"), "21919");
 assert.equal(extractStCodeFromFilename("RAJDEEP DEY_21919.png"), "21919");
 assert.equal(extractStCodeFromFilename("ST_21919.jpeg"), "21919");
 assert.equal(extractStCodeFromFilename("photo_00021919.jpg"), "00021919");
 
-console.log("Canonical import edge cases passed: zero duplicate keys and data-quality normalization verified.");
+const installments = buildInstallments({ totalFee: 3600, admissionFee: 600, installmentCount: 6, installmentAmount: 500, admissionDate: "2026-04-01" });
+assert.equal(installments.reduce((sum, item) => sum + item.amount, 0), 3600);
+assert.equal(installments[0].label, "Admission Fee");
+const allocation = allocatePaymentsFIFO(installments, [{ amount: 600, paymentDate: "2026-04-01" }, { amount: 500, paymentDate: "2026-05-01" }]);
+assert.equal(allocation.installments[0].status, "Paid");
+assert.equal(allocation.installments[1].status, "Paid");
+assert.equal(allocation.installments[2].paid, 0);
+const discounted = buildInstallments({ totalFee: 3100, admissionFee: 600, installmentCount: 6, installmentAmount: 500, admissionDate: "2026-04-01" });
+assert.equal(discounted.reduce((sum, item) => sum + item.amount, 0), 3100);
+
+const summary = buildStudentFeeSummary({
+  student: { course: "SM-III", totalFee: 3600 },
+  plan: { courseFeeTotal: 3600, discount: 0, admissionFee: 600, registrationFee: 200, idCardFee: 100 },
+  importedPayments: [
+    { stCode: "21919", mrNo: "10", paymentDate: "2026-04-01", amountPaid: 500, source: "EXCEL_IMPORT", items: [{ purpose: "Installment", amount: 500 }] },
+    { stCode: "21919", mrNo: "11", paymentDate: "2026-04-01", amountPaid: 350, source: "EXCEL_IMPORT", items: [{ purpose: "Registration Fee", amount: 200 }, { purpose: "ID Card Fee", amount: 100 }, { purpose: "Late Fine", amount: 50 }] }
+  ]
+});
+assert.equal(summary.coursePaid, 500);
+assert.equal(summary.totalInstituteExtras, 350);
+assert.equal(summary.totalCollected, 850);
+assert.equal(summary.due, 3100);
+assert.equal(summary.feeStatus, "Partial");
+assert.equal(summary.registrationCharges, 200);
+assert.equal(summary.idCardCharges, 100);
+assert.equal(summary.lateFine, 50);
+
+const dedupedSummary = buildStudentFeeSummary({
+  student: { course: "SM-III", totalFee: 3600 },
+  importedPayments: [{ stCode: "21919", mrNo: "12", paymentDate: "2026-04-01", amountPaid: 500, source: "EXCEL_IMPORT" }],
+  manualPayments: [{ stCode: "21919", mrNo: "12", paymentDate: "2026-04-01", amount: 500, items: [{ purpose: "Installment", amount: 500 }] }]
+});
+assert.equal(dedupedSummary.receipts.length, 1);
+assert.equal(dedupedSummary.coursePaid, 500);
+assert.equal(dedupedSummary.duplicateReceiptCount, 1);
+
+console.log("Canonical import edge cases passed: zero duplicate keys, fee buckets, FIFO and dedupe verified.");

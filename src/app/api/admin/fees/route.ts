@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requirePermission } from "@/lib/auth";
 import { recalculateStudentFees } from "@/lib/import/fee-aggregate";
 import { normalizeStCode, parseSafeDate } from "@/lib/import/canonical";
+import { normalizeMrNo } from "@/lib/import/canonical-rows";
 import FeePayment from "@/models/FeePayment";
 import Student from "@/models/Student";
 
@@ -21,20 +22,36 @@ export async function POST(request: Request) {
     const student = await Student.findOne({ stCode }).select("_id course").lean();
     if (!student) return NextResponse.json({ ok: false, error: "STUDENT_NOT_FOUND" }, { status: 404 });
 
+    const normalizedMrNo = normalizeMrNo(mrNo);
+    const normalizedPaymentKey = `${stCode}|${normalizedMrNo}`;
+    const items = [{ purpose: "Installment", type: "Installment", feeBucket: "COURSE_FEE" as const, amount: amountPaid, installmentMonth: String(body.installmentMonth ?? "") }];
     const payment = await FeePayment.findOneAndUpdate(
-      { stCode, mrNo, paymentDate: date.date, amountPaid },
+      {
+        $or: [
+          { normalizedPaymentKey },
+          { stCode, normalizedMrNo },
+          { stCode, mrNo, paymentDate: date.date, amountPaid }
+        ]
+      },
       {
         $set: {
           stCode,
+          normalizedStCode: stCode,
           studentId: student._id,
           studentNameClean: String(body.studentName ?? student.course ?? stCode),
           rawStudentName: String(body.studentName ?? ""),
           course: String(body.course || student.course || ""),
           amountPaid,
           mrNo,
+          normalizedMrNo,
+          normalizedPaymentKey,
           paymentDate: date.date,
           isMappedToStudent: true,
           source: "MANUAL",
+          feeBucket: "COURSE_FEE",
+          items,
+          breakup: { admissionFee: 0, installment: amountPaid, courseFee: 0, registrationFee: 0, idCardFee: 0, lateFine: 0, labCharge: 0, other: 0 },
+          installmentMonth: String(body.installmentMonth ?? ""),
           createdBy: actor.id
         }
       },

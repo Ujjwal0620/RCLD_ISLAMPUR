@@ -23,9 +23,9 @@ assert.ok(rows[0].issues.some(issue => issue.code === "DUPLICATE_REGISTRATION_CO
 assert.ok(rows[0].issues.some(issue => issue.code === "DUPLICATE_FORM_NUMBER"));
 assert.ok(rows[1].issues.some(issue => issue.code === "DOB_AFTER_ADMISSION"));
 assert.ok(rows[1].issues.some(issue => issue.code === "INVALID_PHONE"));
-assert.equal(financialYearForDate("31/03/2025"), "2024-25");
-assert.equal(financialYearForDate("01/04/2025"), "2025-26");
-assert.equal(paymentDeduplicationKey({studentCode:"19144.0",receiptNo:1,paymentDate:"01/04/2025",amount:"500"}), "19144|2025-26|1|2025-04-01|50000");
+assert.equal(financialYearForDate("31/03/2025"), "2024-2025");
+assert.equal(financialYearForDate("01/04/2025"), "2025-2026");
+assert.equal(paymentDeduplicationKey({studentCode:"19144.0",receiptNo:1,paymentDate:"01/04/2025",amount:"500"}), "19144|1|2025-2026");
 assert.equal(courseFeeForLegacyLabel("SM-III").totalFeePaise, 360000);
 assert.equal(courseFeeForLegacyLabel("SM-VI").totalFeePaise, 370000);
 assert.equal(courseFeeForLegacyLabel("ROBOTICS").totalFeePaise, 1300000);

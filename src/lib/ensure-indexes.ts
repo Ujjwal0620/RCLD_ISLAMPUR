@@ -86,7 +86,10 @@ async function ensure(): Promise<void> {
     Student.collection.createIndex({ dataStatus: 1 }, { name: "student_data_status" }),
     Student.collection.createIndex({ hasFeesMapped: 1 }, { name: "student_fee_mapped" }),
     Student.collection.createIndex({ stCode: 1 }, { unique: true, name: "student_stcode_unique", partialFilterExpression: { $and: [{ stCode: { $type: "string" } }, { stCode: { $gt: "" } }] } }),
-    FeePayment.collection.createIndex({ stCode: 1, mrNo: 1, paymentDate: 1, amountPaid: 1 }, { unique: true, name: "fee_payment_unique" }),
+    FeePayment.collection.createIndex(
+      { normalizedPaymentKey: 1 },
+      { unique: true, name: "fee_payment_normalized_key_unique", partialFilterExpression: { normalizedPaymentKey: { $type: "string", $gt: "" } } }
+    ),
     FeePayment.collection.createIndex({ studentId: 1, paymentDate: -1 }, { name: "fee_payment_student" }),
     FeePayment.collection.createIndex({ stCode: 1, paymentDate: -1 }, { name: "fee_payment_code_date" }),
     FeePayment.collection.createIndex({ studentId: 1 }, { name: "fee_payment_student_id" }),

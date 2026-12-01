@@ -1,4 +1,4 @@
-import { buildStudentQuality, cleanStudentName, normalizeAddress, normalizeCourse, normalizeFormNo, normalizeGender, normalizeStCode, parsePhones, parseSafeDate } from "@/lib/import/canonical";
+import { buildStudentQuality, cleanStudentName, extractNormalizedStCode, normalizeAddress, normalizeCourse, normalizeFormNo, normalizeGender, parsePhones, parseSafeDate } from "@/lib/import/canonical";
 
 export type RawStudentRow = Record<string, unknown> & { __row?: number };
 export type RawFeeRow = Record<string, unknown> & { __row?: number };
@@ -13,11 +13,24 @@ export type NormalizedStudent = {
 export type NormalizedFee = {
   stCode: string;
   mrNo: string;
+  normalizedMrNo: string;
+  normalizedPaymentKey: string;
+  financialYear: string;
   paymentDate: Date;
   amountPaid: number;
+  feeBucket: "COURSE_FEE" | "INSTITUTE_EXTRA";
+  items: Array<{ purpose: string; amount: number; feeBucket: "COURSE_FEE" | "INSTITUTE_EXTRA" }>;
   set: Record<string, unknown>;
   warnings: string[];
 };
+
+export function normalizeMrNo(value: unknown): string {
+  return String(value ?? "")
+    .trim()
+    .replace(/\.0+$/, "")
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase();
+}
 
 function value(row: RawStudentRow, ...keys: string[]): unknown {
   for (const key of keys) {
@@ -27,7 +40,10 @@ function value(row: RawStudentRow, ...keys: string[]): unknown {
 }
 
 export function normalizeStudentRow(row: RawStudentRow): NormalizedStudent | null {
-  const stCode = normalizeStCode(value(row, "St_Code", "stCode", "RegistrationNo", "registrationNo", "regnNo"));
+  const stCode = extractNormalizedStCode(
+    value(row, "St_Code", "stCode", "RegistrationNo", "registrationNo", "regnNo"),
+    value(row, "St_Name", "stName", "name", "fullName")
+  );
   if (!stCode) return null;
 
   const rawName = String(value(row, "St_Name", "stName", "name", "fullName") ?? "").trim();
@@ -122,7 +138,7 @@ export function dedupeStudentRows(rows: RawStudentRow[]): { rows: RawStudentRow[
   const byCode = new Map<string, RawStudentRow>();
   const conflicts: Array<{ stCode: string; rowNumber: number; primaryName: string; conflictingName: string }> = [];
   for (const row of rows) {
-    const stCode = normalizeStCode(value(row, "St_Code", "stCode", "regnNo"));
+    const stCode = extractNormalizedStCode(value(row, "St_Code", "stCode", "regnNo"), value(row, "St_Name", "name"));
     if (!stCode) continue;
     const existing = byCode.get(stCode);
     if (!existing) {
@@ -140,9 +156,17 @@ export function dedupeStudentRows(rows: RawStudentRow[]): { rows: RawStudentRow[
   return { rows: [...byCode.values()].sort((a, b) => Number(a.__row ?? 0) - Number(b.__row ?? 0)), conflicts };
 }
 
+/** Indian financial year label for a payment date (April–March). */
+export function financialYearForPaymentDate(date: Date): string {
+  const year = date.getUTCFullYear();
+  const month = date.getUTCMonth() + 1;
+  return month >= 4 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+}
+
 export function normalizeFeeRow(row: RawFeeRow): NormalizedFee | null {
-  const stCode = normalizeStCode(value(row, "St_Code", "stCode", "regnNo"));
+  const stCode = extractNormalizedStCode(value(row, "St_Code", "stCode", "regnNo"), value(row, "St_Name", "name"));
   const mrNo = String(value(row, "MR_No", "mrNo", "receiptNo") ?? "").trim().replace(/\.0+$/, "");
+  const normalizedMrNo = normalizeMrNo(mrNo);
   const amountPaid = Number(String(value(row, "Amt_Paid", "amountPaid", "amount") ?? "").replace(/[,₹\s]/g, ""));
   const payment = parseSafeDate(value(row, "D_O_P", "paymentDate", "dateOfPayment"));
   const warnings: string[] = [];
@@ -150,29 +174,45 @@ export function normalizeFeeRow(row: RawFeeRow): NormalizedFee | null {
   if (!mrNo) warnings.push("MISSING_MR_NO");
   if (!Number.isFinite(amountPaid) || amountPaid <= 0) warnings.push("INVALID_AMOUNT");
   if (!payment.date) warnings.push("INVALID_PAYMENT_DATE");
+  // Course is intentionally not required: fee sheets leave it blank and the
+  // student's own course is inherited. D_O_P < D_O_A is not an error either.
   if (warnings.length) return null;
 
   const rawStudentName = String(value(row, "St_Name", "name") ?? "").trim();
   const studentNameClean = String(value(row, "St_Name_cr", "studentNameClean") ?? "").trim() || cleanStudentName(rawStudentName, stCode);
   const course = String(value(row, "Course", "course") ?? "").trim() || null;
+  const feeBucket = "COURSE_FEE" as const;
+  const items = [{ purpose: "Installment", amount: amountPaid, feeBucket }];
+  const financialYear = financialYearForPaymentDate(payment.date as Date);
+  // MR numbers reset every financial year, so the year must be part of the key.
+  const normalizedPaymentKey = `${stCode}|${normalizedMrNo}|${financialYear}`;
 
   return {
     stCode,
     mrNo,
+    normalizedMrNo,
+    normalizedPaymentKey,
+    financialYear,
     paymentDate: payment.date as Date,
     amountPaid,
+    feeBucket,
+    items,
     warnings,
     set: {
       stCode,
       normalizedStCode: stCode,
       mrNo,
+      normalizedMrNo,
+      normalizedPaymentKey,
+      financialYear,
       paymentDate: payment.date,
       amountPaid,
+      feeBucket,
+      items,
+      breakup: { admissionFee: 0, installment: amountPaid, registrationFee: 0, idCardFee: 0, lateFine: 0, labCharge: 0, other: 0 },
       studentNameClean,
       rawStudentName,
       course,
-      isMappedToStudent: false,
-      studentId: null,
       source: "EXCEL_IMPORT",
       sourceRow: Number(row.__row ?? 0)
     }
@@ -180,6 +220,8 @@ export function normalizeFeeRow(row: RawFeeRow): NormalizedFee | null {
 }
 
 export function feeKey(row: { stCode: string; mrNo: string; paymentDate: Date; amountPaid: number }): string {
+  const normalizedMr = normalizeMrNo(row.mrNo);
+  if (normalizedMr) return `${row.stCode}|${normalizedMr}|${financialYearForPaymentDate(row.paymentDate)}`;
   return `${row.stCode}|${row.mrNo}|${row.paymentDate.toISOString()}|${Math.round(row.amountPaid * 100)}`;
 }
 
@@ -189,20 +231,33 @@ export function buildFeeUpsertOperations<TStudent extends { _id?: unknown; cours
 ) {
   return rows.map((row) => {
     const student = context.studentByCode.get(row.stCode);
+    const baseSet: Record<string, unknown> = {
+      ...row.set,
+      course: row.set.course || student?.course || null,
+      sessionId: context.sessionId,
+      syncBatchId: context.syncBatchId,
+      sourceFile: context.fileName
+    };
+    if (student) {
+      baseSet.studentId = student._id ?? null;
+      baseSet.isMappedToStudent = true;
+    }
+    const legacyFilter = {
+      stCode: row.stCode,
+      mrNo: row.mrNo,
+      paymentDate: row.paymentDate,
+      amountPaid: row.amountPaid
+    };
     return {
       updateOne: {
-        filter: { stCode: row.stCode, mrNo: row.mrNo, paymentDate: row.paymentDate, amountPaid: row.amountPaid },
-        update: {
-          $set: {
-            ...row.set,
-            studentId: student?._id ?? null,
-            isMappedToStudent: Boolean(student),
-            course: row.set.course || student?.course || null,
-            sessionId: context.sessionId,
-            syncBatchId: context.syncBatchId,
-            sourceFile: context.fileName
-          }
+        filter: {
+          $or: [
+            { normalizedPaymentKey: row.normalizedPaymentKey },
+            { stCode: row.stCode, normalizedMrNo: row.normalizedMrNo, financialYear: row.financialYear },
+            legacyFilter
+          ]
         },
+        update: { $set: baseSet },
         upsert: true
       }
     };

@@ -16,13 +16,67 @@ const today = () => {
   const value = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
   return `${value("year")}-${value("month")}-${value("day")}`;
 };
-const emptyBreakup: Breakup = { admissionFee: 0, installment: 0, labCharge: 0, lateFine: 0, other: 0 };
+const emptyBreakup: Breakup = { admissionFee: 0, installment: 0, registrationFee: 0, idCardFee: 0, labCharge: 0, lateFine: 0, other: 0 };
+
+const itemLabels: Record<keyof Breakup, string> = {
+  admissionFee: "Admission Fee",
+  installment: "Installment",
+  registrationFee: "Registration Fee",
+  idCardFee: "ID Card Fee",
+  labCharge: "Lab Charge",
+  lateFine: "Late Fine",
+  other: "Other"
+};
+
+function collectPrintStyles(): string {
+  const chunks: string[] = [];
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      chunks.push(Array.from(sheet.cssRules).map((rule) => rule.cssText).join("\n"));
+    } catch {
+      // Cross-origin stylesheets cannot be read; the receipt uses local styles only.
+    }
+  }
+  return chunks.join("\n");
+}
 
 export function printFeeReceipt() {
   if (typeof document === "undefined") return;
-  document.body.classList.add("printing-fee-receipt");
-  window.print();
-  window.setTimeout(() => document.body.classList.remove("printing-fee-receipt"), 250);
+  const source = document.getElementById("rcld-fee-receipt-print");
+  if (!source) {
+    window.print();
+    return;
+  }
+  const frame = document.createElement("iframe");
+  frame.setAttribute("aria-hidden", "true");
+  frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden";
+  document.body.appendChild(frame);
+  const win = frame.contentWindow;
+  const doc = win?.document;
+  if (!win || !doc) {
+    frame.remove();
+    window.print();
+    return;
+  }
+  const printCss = `
+    @page{size:A4 portrait;margin:8mm}
+    html,body{margin:0;padding:0;background:#fff}
+    .rcld-fee-sheet{box-shadow:none!important;margin:0 auto!important;max-width:194mm!important;min-height:0!important;border-width:1px!important}
+    .rcld-fee-sheet *{print-color-adjust:exact;-webkit-print-color-adjust:exact}
+  `;
+  doc.open();
+  doc.write(`<!doctype html><html><head><meta charset="utf-8"><style>${collectPrintStyles()}\n${printCss}</style></head><body>${source.outerHTML}</body></html>`);
+  doc.close();
+  const run = () => {
+    try {
+      win.focus();
+      win.print();
+    } finally {
+      window.setTimeout(() => frame.remove(), 1500);
+    }
+  };
+  if (doc.readyState === "complete") window.setTimeout(run, 150);
+  else win.onload = () => window.setTimeout(run, 150);
 }
 
 export default function FeeReceiptWorkspace({ initialStCode = "", initialName = "", initialCourse = "", initialTotalFee = 0, initialDueAmount = 0, profileMode = false }: Props) {
@@ -40,10 +94,22 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
   const [note, setNote] = useState("");
   const [breakup, setBreakup] = useState<Breakup>(emptyBreakup);
   const [totals, setTotals] = useState({ totalFee: initialTotalFee, dueAmount: initialDueAmount });
+  const [saved, setSaved] = useState(false);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
   const total = Object.values(breakup).reduce((sum, value) => sum + Number(value || 0), 0);
+  const coursePortion = Number(breakup.admissionFee || 0) + Number(breakup.installment || 0);
+
+  function updateBreakup(next: Breakup) {
+    setBreakup(next);
+    setSaved(false);
+  }
+
+  function updateReceiptNo(value: string) {
+    setReceiptNo(value);
+    setSaved(false);
+  }
 
   async function search() {
     setMessage("");
@@ -63,6 +129,7 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
     setCourse(result.course);
     setQuery(result.stCode);
     setResults([]);
+    setSaved(false);
   }
 
   async function save() {
@@ -70,12 +137,15 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
     setBusy(true);
     setMessage("");
     try {
-      const response = await fetch("/api/admin/fees/receipt", {
+      const items = (Object.keys(itemLabels) as Array<keyof Breakup>)
+        .map((key) => ({ purpose: itemLabels[key], amount: Number(breakup[key] || 0) }))
+        .filter((item) => item.amount > 0);
+      const response = await fetch(`/api/students/${encodeURIComponent(selected.stCode)}/fees`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          stCode: selected.stCode,
-          mrNo: receiptNo,
+          action: "payment",
+          receiptNo,
           paymentDate,
           studentName,
           course,
@@ -83,12 +153,16 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
           paymentMode,
           referenceNumber,
           note,
-          breakup
+          items
         })
       });
-      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; totals?: { totalFee: number; dueAmount: number } };
+      const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: string; summary?: { courseFee: number; instituteExtra: number; due?: number; totalFee?: number } };
       if (!response.ok || !data.ok) throw new Error(data.error || "RECEIPT_SAVE_FAILED");
-      setTotals(data.totals ?? totals);
+      setTotals((current) => ({
+        totalFee: data.summary?.totalFee ?? current.totalFee,
+        dueAmount: data.summary?.due ?? Math.max(0, current.dueAmount - (data.summary?.courseFee ?? 0))
+      }));
+      setSaved(true);
       setMessage("Receipt saved and ready to print.");
       router.refresh();
     } catch (caught) {
@@ -110,7 +184,7 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
     referenceNumber,
     note,
     totalFees: totals.totalFee,
-    dueAmount: Math.max(0, totals.dueAmount - total)
+    dueAmount: Math.max(0, totals.dueAmount - (saved ? 0 : coursePortion))
   };
 
   return <div className="fee-entry-workspace">
@@ -121,13 +195,13 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
         {!profileMode && results.length > 0 && <div className="fee-search-results">{results.map(result => <button type="button" key={result.stCode || result.name} onClick={() => choose(result)}><b>{result.name}</b><span>{result.stCode || "—"} · {result.course || "—"} · {result.phone || "—"}</span></button>)}</div>}
         {selected && <p className="toast-message">Selected: <b>{selected.name}</b> · {selected.stCode}</p>}
         <div className="student-form-grid">
-          <label>Receipt No.<input value={receiptNo} onChange={event => setReceiptNo(event.target.value)} /></label>
-          <label>Payment date<input type="date" value={paymentDate} onChange={event => setPaymentDate(event.target.value)} /></label>
+          <label>Receipt No.<input value={receiptNo} onChange={event => updateReceiptNo(event.target.value)} /></label>
+          <label>Payment date<input type="date" value={paymentDate} onChange={event => { setPaymentDate(event.target.value); setSaved(false); }} /></label>
           <label>Student name<input value={studentName} onChange={event => setStudentName(event.target.value)} /></label>
           <label>Course<input value={course} onChange={event => setCourse(event.target.value)} /></label>
           <label>Installment month<input value={installmentMonth} placeholder="e.g. April 2025" onChange={event => setInstallmentMonth(event.target.value)} /></label>
           <label>Payment mode<select value={paymentMode} onChange={event => setPaymentMode(event.target.value)}><option>Cash</option><option>UPI</option><option>Bank Transfer</option><option>Card</option><option>Cheque</option><option>Demand Draft</option></select></label>
-          {(["admissionFee", "installment", "labCharge", "lateFine", "other"] as const).map(key => <label key={key}>{key === "admissionFee" ? "Admission Fee" : key === "labCharge" ? "Lab Charge" : key === "lateFine" ? "Late Fine" : key === "other" ? "Others" : "Installment"}<input type="number" min={0} value={breakup[key] || ""} onChange={event => setBreakup({ ...breakup, [key]: Number(event.target.value) })} /></label>)}
+          {(["admissionFee", "installment", "registrationFee", "idCardFee", "labCharge", "lateFine", "other"] as const).map(key => <label key={key}>{itemLabels[key]}<input type="number" min={0} value={breakup[key] || ""} onChange={event => updateBreakup({ ...breakup, [key]: Number(event.target.value) })} /></label>)}
           <label>Reference<input value={referenceNumber} onChange={event => setReferenceNumber(event.target.value)} /></label>
           <label className="form-full">Note / details<textarea value={note} onChange={event => setNote(event.target.value)} /></label>
         </div>
@@ -136,6 +210,6 @@ export default function FeeReceiptWorkspace({ initialStCode = "", initialName = 
         <div className="form-actions"><button type="button" className="primary-action" disabled={busy} onClick={() => void save()}><Save size={15} /> Save receipt</button><button type="button" className="secondary-action" onClick={printFeeReceipt}><Printer size={15} /> Print / Save as PDF</button></div>
       </div>
     </div>
-    <div className="fee-entry-preview"><span className="eyebrow">LIVE HALF-A4 PREVIEW</span><FeeReceiptSheet data={receipt} /></div>
+    <div className="fee-entry-preview"><span className="eyebrow">LIVE A4 PREVIEW</span><FeeReceiptSheet data={receipt} /></div>
   </div>;
 }

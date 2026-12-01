@@ -10,12 +10,12 @@ const STAGES = ["Reading & Validating File", "Importing Students", "Importing & 
 const STUDENT_CHUNK = 500;
 const FEE_CHUNK = 1000;
 
-type Stats = { inserted: number; updated: number; duplicatesMerged: number; matchedFees: number; skippedUnmatchedFees: number; warnings: number; conflicts: number };
+type Stats = { inserted: number; updated: number; skipped: number; duplicatesMerged: number; matchedFees: number; skippedUnmatchedFees: number; warnings: number; conflicts: number };
 type Conflict = { stCode: string; rowNumber: number; primaryName: string; conflictingName: string; kind?: string };
 type Parsed = { sheetNames: string[]; studentSheet: string | null; feeSheet: string | null; studentRows: RawStudentRow[]; feeRows: RawFeeRow[] };
 type Preflight = { mode: string; totalStudents: number; existingStudents: number; newStudents: number; duplicateStudents: number; matchedFeeRows: number; skippedFeeRows: number; staleStudents: number; staleFees: number };
 
-const emptyStats: Stats = { inserted: 0, updated: 0, duplicatesMerged: 0, matchedFees: 0, skippedUnmatchedFees: 0, warnings: 0, conflicts: 0 };
+const emptyStats: Stats = { inserted: 0, updated: 0, skipped: 0, duplicatesMerged: 0, matchedFees: 0, skippedUnmatchedFees: 0, warnings: 0, conflicts: 0 };
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -189,7 +189,7 @@ export default function ImportCenterClient() {
           const batch = studentRows.slice(index, index + STUDENT_CHUNK);
           const batchStart = Number(batch[0]?.__row ?? index + 2);
           const batchEnd = Number(batch[batch.length - 1]?.__row ?? index + batch.length + 1);
-          const result = await postJson<{ inserted?: number; updated?: number; duplicatesMerged?: number; conflicts?: number }>("/api/import/students/chunk", {
+          const result = await postJson<{ inserted?: number; updated?: number; skipped?: number; duplicatesMerged?: number; conflicts?: number }>("/api/import/students/chunk", {
             sessionId: session.sessionId,
             rows: batch,
             conflicts: conflicts.filter((conflict) => conflict.kind === "DUPLICATE_ST_CODE" && Number(conflict.rowNumber) >= batchStart && Number(conflict.rowNumber) <= batchEnd)
@@ -199,6 +199,7 @@ export default function ImportCenterClient() {
             ...current,
             inserted: current.inserted + (result.inserted ?? 0),
             updated: current.updated + (result.updated ?? 0),
+            skipped: current.skipped + (result.skipped ?? 0),
             duplicatesMerged: current.duplicatesMerged + (result.duplicatesMerged ?? 0),
             conflicts: current.conflicts + (result.conflicts ?? 0)
           }));
@@ -211,13 +212,14 @@ export default function ImportCenterClient() {
           if (cancelledRef.current) return;
           while (pausedRef.current && !cancelledRef.current) await sleep(250);
           const batch = matchedFeeRows.slice(index, index + FEE_CHUNK);
-          const result = await postJson<{ matchedFees?: number; duplicatesMerged?: number; warnings?: number }>("/api/import/fees/chunk", {
+          const result = await postJson<{ inserted?: number; updated?: number; skipped?: number; matchedFees?: number; duplicatesMerged?: number; warnings?: number }>("/api/import/fees/chunk", {
             sessionId: session.sessionId,
             rows: batch
           });
           setFeesDone(Math.min(matchedFeeRows.length, index + batch.length));
           setStats((current) => ({
             ...current,
+            skipped: current.skipped + (result.skipped ?? 0),
             matchedFees: current.matchedFees + (result.matchedFees ?? 0),
             duplicatesMerged: current.duplicatesMerged + (result.duplicatesMerged ?? 0),
             warnings: current.warnings + (result.warnings ?? 0)
@@ -333,6 +335,7 @@ export default function ImportCenterClient() {
           <div className="stat-grid">
             <div><span>Inserted</span><strong>{formatNumber(stats.inserted)}</strong></div>
             <div><span>Updated</span><strong>{formatNumber(stats.updated)}</strong></div>
+            <div><span>Skipped unchanged</span><strong>{formatNumber(stats.skipped)}</strong></div>
             <div><span>Duplicates merged</span><strong>{formatNumber(stats.duplicatesMerged)}</strong></div>
             <div><span>Matched fees</span><strong>{formatNumber(stats.matchedFees)}</strong></div>
             <div><span>Unmatched fees skipped</span><strong>{formatNumber(preflight?.skippedFeeRows ?? 0)}</strong></div>

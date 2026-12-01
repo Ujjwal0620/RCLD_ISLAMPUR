@@ -13,6 +13,7 @@ import ImportLog from "@/models/ImportLog";
 import FeeLedgerEntry from "@/models/FeeLedgerEntry";
 import {courseFeeForLegacyLabel,normalizeLegacyCode} from "@/lib/import/student-import";
 import {buildStudentPreview,buildPaymentPreview} from "@/lib/import/workbook";
+import {guardStudentImportUpdate} from "@/lib/import/import-field-guard";
 export const runtime="nodejs";export const maxDuration=300;
 const CHUNK=500;
 const batches=<T,>(a:T[],n=CHUNK)=>Array.from({length:Math.ceil(a.length/n)},(_,i)=>a.slice(i*n,(i+1)*n));
@@ -69,7 +70,7 @@ export async function POST(request:Request){
     }catch(e){stats.errors.push("Student row "+String(row.sourceRow)+": "+(e instanceof Error?e.message:"write failed"));}
    }
    const masterOps:unknown[]=[];for(const id of newMasters){const m=masterById.get(id)!;masterOps.push({insertOne:{document:m}});}for(const id of changedMasters){if(newMasters.has(id))continue;const m=masterById.get(id)!;masterOps.push({updateOne:{filter:{_id:new mongoose.Types.ObjectId(id)},update:{$set:{currentStCode:m.currentStCode,currentAdmissionDate:m.currentAdmissionDate,allRegistrationCodes:m.allRegistrationCodes,previousCodes:m.previousCodes,studentId:m.studentId,enrollments:m.enrollments}}}});}
-   const studentOps:unknown[]=[];for(const id of newStudents){const s=studentById.get(id)!;studentOps.push({insertOne:{document:s}});}for(const id of changedStudents){if(newStudents.has(id))continue;const s=studentById.get(id)!;studentOps.push({updateOne:{filter:{_id:new mongoose.Types.ObjectId(id)},update:{$set:{masterId:s.masterId,normalizedStCode:s.normalizedStCode,regnNo:s.regnNo,previousCodes:s.previousCodes,currentCourse:s.currentCourse,admissionDate:s.admissionDate}}}});}
+    const studentOps:unknown[]=[];for(const id of newStudents){const s=studentById.get(id)!;studentOps.push({insertOne:{document:s}});}for(const id of changedStudents){if(newStudents.has(id))continue;const s=studentById.get(id)!;const guardedSet=guardStudentImportUpdate({masterId:s.masterId,normalizedStCode:s.normalizedStCode,regnNo:s.regnNo,previousCodes:s.previousCodes,currentCourse:s.currentCourse,admissionDate:s.admissionDate},s);studentOps.push({updateOne:{filter:{_id:new mongoose.Types.ObjectId(id)},update:{$set:guardedSet}}});}
    await Promise.all([
     safeBulk("Student master writes",()=>StudentMaster.bulkWrite(masterOps as Parameters<typeof StudentMaster.bulkWrite>[0],{ordered:false})),
     safeBulk("Student writes",()=>Student.bulkWrite(studentOps as Parameters<typeof Student.bulkWrite>[0],{ordered:false})),

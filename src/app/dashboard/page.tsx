@@ -9,6 +9,10 @@ import DashboardAuditClient, {
   type StudentAuditRow,
 } from "@/components/dashboard/DashboardAuditClient";
 import DashboardPeriodPicker from "@/components/dashboard/DashboardPeriodPicker";
+import DashboardRangePanel, {
+  type RangeAdmissionDetail,
+  type RangePaymentDetail,
+} from "@/components/dashboard/DashboardRangePanel";
 import RecentAdmissionsCard, {
   type RecentAdmissionRow,
 } from "@/components/dashboard/RecentAdmissionsCard";
@@ -24,6 +28,8 @@ type AuditParams = {
   audit?: string;
   period?: string;
   date?: string;
+  from?: string;
+  to?: string;
 };
 type Period = "day" | "month" | "year";
 
@@ -92,6 +98,19 @@ export default async function DashboardPage({
     rangeStart = new Date(Date.UTC(year, 0, 1));
     rangeEnd = new Date(Date.UTC(year + 1, 0, 1));
   }
+  const isIsoDate = (value?: string): value is string =>
+    !!value && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const detailFrom = isIsoDate(params.from) ? params.from : "";
+  let detailTo = isIsoDate(params.to) ? params.to : "";
+  if (detailFrom && detailTo && detailTo < detailFrom) detailTo = detailFrom;
+  const hasRange = Boolean(detailFrom && detailTo);
+  const detailStart = hasRange ? new Date(`${detailFrom}T00:00:00.000Z`) : null;
+  let detailEnd: Date | null = null;
+  if (detailStart) {
+    const endDate = new Date(`${detailTo}T00:00:00.000Z`);
+    const nextDay = new Date(endDate.getTime() + 86400000);
+    detailEnd = nextDay <= detailStart ? new Date(detailStart.getTime() + 86400000) : nextDay;
+  }
   const trendFormat =
     period === "day"
       ? "%Y-%m-%d %H:00"
@@ -138,6 +157,8 @@ export default async function DashboardPage({
     noFeeStudents,
     incompleteStudents,
     conflicts,
+    rangeAdmissions,
+    rangePayments,
   ] = await Promise.all([
     Student.countDocuments({ stCode: { $ne: "" } }),
     Student.countDocuments({
@@ -208,9 +229,10 @@ export default async function DashboardPage({
       { $sort: { _id: 1 } },
     ]),
     Student.find({})
-      .sort({ admissionDate: -1, stCodeNumeric: -1 })
+      .sort({ admissionDate: -1, dateOfAdmission: -1, createdAt: -1 })
+      .limit(200)
       .select(
-        "_id stCode cleanName fullName course admissionDate totalFeesPaid",
+        "_id stCode cleanName fullName course admissionDate dateOfAdmission createdAt totalFee totalFeesPaid totalPaid dueAmount feeStatus",
       )
       .lean(),
     FeePayment.aggregate<Group>([
@@ -259,6 +281,24 @@ export default async function DashboardPage({
       .sort({ createdAt: -1 })
       .limit(200)
       .lean(),
+    detailStart && detailEnd
+      ? Student.find({ admissionDate: { $gte: detailStart, $lt: detailEnd } })
+          .sort({ admissionDate: 1, stCode: 1 })
+          .limit(10000)
+          .select(
+            "_id stCode cleanName fullName fatherName course primaryPhone studentMobile admissionDate totalFee totalFeesPaid totalPaid dueAmount feeStatus",
+          )
+          .lean()
+      : Promise.resolve([]),
+    detailStart && detailEnd
+      ? FeePayment.find({ paymentDate: { $gte: detailStart, $lt: detailEnd } })
+          .sort({ paymentDate: 1 })
+          .limit(10000)
+          .select(
+            "_id stCode studentNameClean rawStudentName course amountPaid paymentDate mrNo paymentMode feeBucket referenceNumber note",
+          )
+          .lean()
+      : Promise.resolve([]),
   ]);
 
   const feeSummary = feeTotals[0] ?? { total: 0, matched: 0 };
@@ -339,14 +379,87 @@ export default async function DashboardPage({
     fileName: String(conflict.fileName ?? ""),
     kind: String(conflict.kind ?? ""),
   }));
-  const recentRows: RecentAdmissionRow[] = recentFeed.map((student) => ({
-    id: String(student._id),
-    stCode: String(student.stCode ?? ""),
-    name: String(student.cleanName || student.fullName || "Name not recorded"),
-    course: String(student.course ?? ""),
-    admissionDate: iso(student.admissionDate),
-    feesPaid: Number(student.totalFeesPaid ?? 0),
-  }));
+  const recentRows: RecentAdmissionRow[] = recentFeed
+    .map((student) => {
+      const totalFee = Number(student.totalFee ?? 0);
+      const feesPaid = Number(student.totalFeesPaid ?? student.totalPaid ?? 0);
+      const dueAmount = Number(student.dueAmount ?? Math.max(0, totalFee - feesPaid));
+      const rawStatus = String(student.feeStatus ?? "");
+      const feeStatus: RecentAdmissionRow["feeStatus"] =
+        (/paid/i.test(rawStatus) && !/not|un/i.test(rawStatus)) || (totalFee > 0 && dueAmount <= 0)
+          ? "Paid"
+          : /partial/i.test(rawStatus) || feesPaid > 0
+            ? "Partial"
+            : "Due";
+      return {
+        id: String(student._id),
+        stCode: String(student.stCode ?? ""),
+        name: String(student.cleanName || student.fullName || "Name not recorded"),
+        course: String(student.course ?? ""),
+        admissionDate: iso(student.admissionDate ?? student.dateOfAdmission ?? student.createdAt),
+        totalFee,
+        feesPaid,
+        dueAmount,
+        feeStatus,
+      };
+    })
+    .sort((a, b) => {
+      const aTime = a.admissionDate ? new Date(a.admissionDate).getTime() : 0;
+      const bTime = b.admissionDate ? new Date(b.admissionDate).getTime() : 0;
+      return bTime - aTime;
+    });
+
+  const rangeAdmissionRows: RangeAdmissionDetail[] = rangeAdmissions.map(
+    (student) => {
+      const totalFee = Number(student.totalFee ?? 0);
+      const feesPaid = Number(
+        student.totalFeesPaid ?? student.totalPaid ?? 0,
+      );
+      const dueAmount = Number(
+        student.dueAmount ?? Math.max(0, totalFee - feesPaid),
+      );
+      const rawStatus = String(student.feeStatus ?? "");
+      const feeStatus =
+        (/paid/i.test(rawStatus) && !/not|un/i.test(rawStatus)) ||
+        (totalFee > 0 && dueAmount <= 0)
+          ? "Paid"
+          : /partial/i.test(rawStatus) || feesPaid > 0
+            ? "Partial"
+            : "Due";
+      return {
+        id: String(student._id),
+        stCode: String(student.stCode ?? ""),
+        name: String(student.cleanName || student.fullName || "Name not recorded"),
+        fatherName: String(student.fatherName ?? ""),
+        phone: String(student.primaryPhone || student.studentMobile || ""),
+        course: String(student.course ?? ""),
+        admissionDate: iso(student.admissionDate),
+        totalFee,
+        feesPaid,
+        dueAmount,
+        feeStatus,
+      };
+    },
+  );
+  const rangePaymentRows: RangePaymentDetail[] = rangePayments.map(
+    (payment) => ({
+      id: String(payment._id),
+      stCode: String(payment.stCode ?? ""),
+      name: String(
+        payment.studentNameClean ||
+          payment.rawStudentName ||
+          "Name not recorded",
+      ),
+      course: String(payment.course ?? ""),
+      amount: Number(payment.amountPaid ?? 0),
+      paymentDate: iso(payment.paymentDate),
+      mrNo: String(payment.mrNo ?? ""),
+      paymentMode: String(payment.paymentMode ?? ""),
+      feeBucket: String(payment.feeBucket ?? ""),
+      referenceNumber: String(payment.referenceNumber ?? ""),
+      note: String(payment.note ?? ""),
+    }),
+  );
 
   return (
     <section className="erp-dashboard">
@@ -414,6 +527,13 @@ export default async function DashboardPage({
           <small>Complete profile + mapped fees + photo</small>
         </article>
       </div>
+
+      <DashboardRangePanel
+        from={detailFrom}
+        to={detailTo}
+        admissions={rangeAdmissionRows}
+        payments={rangePaymentRows}
+      />
 
       <div className="dashboard-charts">
         <article className="erp-card">
